@@ -1,0 +1,1001 @@
+openapi: 3.1.0
+info:
+  title: Nutrition app API
+  version: 1.0.0
+  description: |
+    The contract between the phone app and the NestJS API for the MVP.
+
+    - Weights are kilograms, heights are centimetres and nutrition is grams or kcal. The app converts units for display.
+    - The user always comes from the sign-in token. No request accepts a user ID.
+    - A record that belongs to someone else returns 404, the same as one that does not exist.
+    - Null nutrition means unknown, not zero.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: http://localhost:3000/v1
+    description: Local development
+security:
+  - signIn: []
+tags:
+  - name: Account
+  - name: Profile and targets
+  - name: Foods
+  - name: Recipes
+  - name: Food log
+  - name: Weight
+  - name: Weekly check-in
+  - name: System
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      operationId: getHealth
+      summary: Check that the API is running
+      security: []
+      responses:
+        '200':
+          description: Running
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: ok }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /me:
+    get:
+      tags: [Account]
+      operationId: getMe
+      summary: See which setup steps are done
+      responses:
+        '200':
+          description: Account status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Account]
+      operationId: createMe
+      summary: Check age and create the account
+      description: Under 18, nothing is saved and the Firebase sign-in is removed. Repeating the request returns the existing account. Refuses a cancelled sign-in.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [birthDate, timeZone]
+              properties:
+                birthDate: { type: string, format: date }
+                timeZone: { $ref: '#/components/schemas/TimeZone' }
+            example: { birthDate: '1996-04-12', timeZone: America/Edmonton }
+      responses:
+        '200':
+          description: Account exists or was created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403':
+          description: Under the minimum age (`under_age`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: under_age, message: This app is for people 18 and older. }
+    delete:
+      tags: [Account]
+      operationId: deleteMe
+      summary: Delete the account and all its data
+      description: Access ends at once. Data and the Firebase sign-in are erased within 30 days. Needs a sign-in from the last 5 minutes that has not been cancelled.
+      responses:
+        '202':
+          description: Deletion started
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [erasedBy]
+                properties:
+                  erasedBy: { type: string, format: date }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/RecentSignInNeeded' }
+
+  /me/export:
+    get:
+      tags: [Account]
+      operationId: exportMe
+      summary: Download all personal data
+      description: Returns profile, consents, targets, check-ins, food log, custom foods, recipes and weights. Needs a sign-in from the last 5 minutes that has not been cancelled.
+      responses:
+        '200':
+          description: A JSON file
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/RecentSignInNeeded' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /me/consents/{type}:
+    parameters:
+      - name: type
+        in: path
+        required: true
+        schema: { type: string, enum: [HEALTH_DATA, TERMS] }
+    put:
+      tags: [Account]
+      operationId: setConsent
+      summary: Give or withdraw consent
+      description: Withdrawing HEALTH_DATA stops new health data from being saved. The app then offers export and deletion.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [granted, version]
+              properties:
+                granted: { type: boolean }
+                version: { type: string, maxLength: 20 }
+            example: { granted: true, version: '2026-12' }
+      responses:
+        '200':
+          description: Account status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /profile:
+    get:
+      tags: [Profile and targets]
+      operationId: getProfile
+      summary: Get the profile
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Profile and targets]
+      operationId: saveProfile
+      summary: Save the profile and calculate targets
+      description: |
+        Needs health data consent. Saves the weight as today's weight.
+        The health safety check is not in the MVP, so the app leaves out `safetyAnswer` for now and the outcome is null.
+        When it is added, the answer is reduced to an outcome. Which condition applies is never asked for or stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProfileInput' }
+            example:
+              birthDate: '1996-04-12'
+              formulaSex: MALE
+              heightCm: 180
+              weightKg: 80
+              activityLevel: MODERATE
+              goal: LOSE
+              units: METRIC
+              timeZone: America/Edmonton
+      responses:
+        '200':
+          description: Profile, with a target unless the safety check prevents one
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [profile, target]
+                properties:
+                  profile: { $ref: '#/components/schemas/Profile' }
+                  target:
+                    oneOf:
+                      - $ref: '#/components/schemas/Target'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403':
+          description: Health data consent is missing (`consent_needed`), or the new birth date is under 18 (`under_age`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: consent_needed, message: Agree to health data use to continue. }
+        '422':
+          description: Weight loss is not offered at this BMI (`goal_not_available`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: goal_not_available, message: Weight loss is not available for your height and weight. }
+
+  /targets/current:
+    get:
+      tags: [Profile and targets]
+      operationId: getCurrentTarget
+      summary: Get today's target and how it was calculated
+      responses:
+        '200':
+          description: Current target
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TargetExplained' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Profile and targets]
+      operationId: adjustTarget
+      summary: Adjust the calorie goal
+      description: Starts today and keeps past targets. Protein stays the same; fat and carbs are recalculated.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kcal]
+              properties:
+                kcal: { type: integer, minimum: 1200, maximum: 6000 }
+            example: { kcal: 2300 }
+      responses:
+        '200':
+          description: New target
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Target' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Below this person's safety limit (`below_safety_limit`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: below_safety_limit, message: 'The lowest goal available for you is 1,500.' }
+
+  /foods/search:
+    get:
+      tags: [Foods]
+      operationId: searchFoods
+      summary: Search the user's foods and USDA foods
+      description: The app waits until typing pauses. If USDA is down, saved results still return with `usdaAvailable` false.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 2, maxLength: 80 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+      responses:
+        '200':
+          description: Matches, custom foods first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [foods, usdaAvailable]
+                properties:
+                  foods:
+                    type: array
+                    items: { $ref: '#/components/schemas/Food' }
+                  usdaAvailable: { type: boolean }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /foods:
+    post:
+      tags: [Foods]
+      operationId: createFood
+      summary: Create a custom food
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FoodInput' }
+            example:
+              name: Grandma's granola
+              baseUnit: G
+              kcal100: 450
+              protein100: 10
+              carbs100: 60
+              fat100: 18
+              servings: [{ label: 1 bowl, baseAmount: 60 }]
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Food' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /foods/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Foods]
+      operationId: getFood
+      summary: Get a food and its serving sizes
+      responses:
+        '200':
+          description: Food
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Food' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Foods]
+      operationId: updateFood
+      summary: Change a custom food
+      description: Past log entries keep their saved nutrition. USDA foods return 404 here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FoodInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Food' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Foods]
+      operationId: archiveFood
+      summary: Remove a custom food from search
+      description: Recipes and past entries that use it still work.
+      responses:
+        '204': { description: Removed }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /recipes:
+    get:
+      tags: [Recipes]
+      operationId: listRecipes
+      summary: List the user's meals and recipes
+      responses:
+        '200':
+          description: Recipes, newest change first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recipes]
+                properties:
+                  recipes:
+                    type: array
+                    items: { $ref: '#/components/schemas/Recipe' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+    post:
+      tags: [Recipes]
+      operationId: createRecipe
+      summary: Create a meal or recipe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecipeInput' }
+            example:
+              name: Chicken stew
+              servings: 4
+              cookedWeightG: 1600
+              items:
+                - { foodId: 7d0f1a52-6a0e-4f0e-9d57-0d3f2f6c1b11, baseAmount: 600 }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Recipe' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /recipes/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Recipes]
+      operationId: getRecipe
+      summary: Get a recipe with its ingredients
+      responses:
+        '200':
+          description: Recipe
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Recipe' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Recipes]
+      operationId: updateRecipe
+      summary: Replace a recipe and its ingredients
+      description: Past log entries keep their saved nutrition.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecipeInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Recipe' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Recipes]
+      operationId: archiveRecipe
+      summary: Remove a recipe from the list
+      responses:
+        '204': { description: Removed }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /days/{date}:
+    parameters: [{ $ref: '#/components/parameters/Date' }]
+    get:
+      tags: [Food log]
+      operationId: getDay
+      summary: Get one day's entries, totals and target
+      responses:
+        '200':
+          description: The day. Entries are sorted by hour.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Day' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /days/{date}/complete:
+    parameters: [{ $ref: '#/components/parameters/Date' }]
+    put:
+      tags: [Food log]
+      operationId: setDayComplete
+      summary: Mark a day as fully logged, or undo it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [complete, changedAt]
+              properties:
+                complete: { type: boolean }
+                changedAt: { type: string, format: date-time }
+      responses:
+        '204': { description: Saved }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/ConsentNeeded' }
+
+  /log-entries/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Food log]
+      operationId: saveLogEntry
+      summary: Add or change a food log entry
+      description: |
+        The phone creates the ID, so sending the same entry twice saves it once.
+        If the ID belongs to someone else's entry, the API returns 404 and changes nothing.
+        The API calculates the nutrition; the phone shows its own estimate until then.
+        If a newer change is already saved, the API keeps it and returns it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LogEntryInput' }
+            examples:
+              food:
+                summary: 150 g of a food at 3 pm
+                value:
+                  localDate: '2026-12-26'
+                  localHour: 15
+                  localMinute: 5
+                  foodId: 7d0f1a52-6a0e-4f0e-9d57-0d3f2f6c1b11
+                  amount: 150
+                  unit: BASE
+                  changedAt: '2026-12-26T22:05:00Z'
+              recipe:
+                summary: 1.5 servings of a recipe, added to 8 am
+                value:
+                  localDate: '2026-12-26'
+                  localHour: 8
+                  recipeId: 0b9c7b1e-51c6-4a55-8b0c-3f0a5d6e7f22
+                  amount: 1.5
+                  unit: SERVING
+                  changedAt: '2026-12-26T22:06:00Z'
+      responses:
+        '200':
+          description: The saved entry
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LogEntry' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/ConsentNeeded' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Food log]
+      operationId: deleteLogEntry
+      summary: Delete a food log entry
+      description: Deleting it again also returns 204.
+      parameters:
+        - name: changedAt
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /log-entries/changes:
+    get:
+      tags: [Food log]
+      operationId: getLogChanges
+      summary: Get entries changed since the last sync
+      description: Includes deleted entries, so another phone can remove them.
+      parameters:
+        - name: cursor
+          in: query
+          description: From the previous response. Leave out on a new phone to get the last 30 days.
+          schema: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Changes, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, deletedIds, cursor, hasMore]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/LogEntry' }
+                  deletedIds:
+                    type: array
+                    items: { type: string, format: uuid }
+                  cursor: { type: string }
+                  hasMore: { type: boolean }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /weights:
+    get:
+      tags: [Weight]
+      operationId: listWeights
+      summary: Get weights and the 7-day average for a date range
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: One item per day that has a weight, oldest first. At most 366 days.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [weights]
+                properties:
+                  weights:
+                    type: array
+                    items: { $ref: '#/components/schemas/WeightPoint' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /weights/{date}:
+    parameters: [{ $ref: '#/components/parameters/Date' }]
+    put:
+      tags: [Weight]
+      operationId: saveWeight
+      summary: Record or replace a day's weight
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kg, changedAt]
+              properties:
+                kg: { type: number, minimum: 20, maximum: 500 }
+                changedAt: { type: string, format: date-time }
+            example: { kg: 79.6, changedAt: '2026-12-26T14:10:00Z' }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WeightPoint' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/ConsentNeeded' }
+    delete:
+      tags: [Weight]
+      operationId: deleteWeight
+      summary: Delete a day's weight
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /check-ins/current:
+    get:
+      tags: [Weekly check-in]
+      operationId: getCurrentCheckIn
+      summary: Get this week's result
+      description: Saved once there is enough data. Until then it is worked out again each time, so adding a missed weight counts.
+      responses:
+        '200':
+          description: This week's check-in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckIn' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /check-ins/{id}/decision:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Weekly check-in]
+      operationId: decideCheckIn
+      summary: Accept or decline the suggested target
+      description: Nothing changes until the user accepts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [ACCEPTED, DECLINED] }
+      responses:
+        '200':
+          description: The check-in, with the new target if accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckIn' }
+        '400': { $ref: '#/components/responses/InvalidInput' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Already decided, or nothing to decide (`already_decided`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    signIn:
+      type: http
+      scheme: bearer
+      bearerFormat: Firebase ID token
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Date:
+      name: date
+      in: path
+      required: true
+      description: The day as the user sees it
+      schema: { type: string, format: date }
+  responses:
+    InvalidInput:
+      description: Something in the request is wrong (`invalid_input`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: invalid_input
+            message: Check the highlighted fields.
+            fields: [{ name: heightCm, message: Enter a height from 90 to 260 cm. }]
+    NotSignedIn:
+      description: The token is missing, expired or invalid, or the account was deleted (`not_signed_in`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: not_signed_in, message: Sign in to continue. }
+    ConsentNeeded:
+      description: Health data consent is missing (`consent_needed`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: consent_needed, message: Agree to health data use to continue. }
+    RecentSignInNeeded:
+      description: The user must sign in again first (`recent_sign_in_needed`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: recent_sign_in_needed, message: Sign in again to confirm it is you. }
+    NotFound:
+      description: It does not exist or belongs to someone else (`not_found`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: not_found, message: We could not find that. }
+    TooManyRequests:
+      description: Slow down and try again (`too_many_requests`)
+      headers:
+        Retry-After:
+          description: Seconds to wait
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: too_many_requests, message: Try again in a few seconds. }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, description: Stable. The app decides what to do from this. }
+        message: { type: string }
+        fields:
+          type: array
+          items:
+            type: object
+            required: [name, message]
+            properties:
+              name: { type: string }
+              message: { type: string }
+    TimeZone: { type: string, maxLength: 64, examples: [America/Edmonton] }
+    Nutrient: { type: [number, 'null'], minimum: 0, description: Null means unknown }
+    Account:
+      type: object
+      required: [healthDataConsent, termsAccepted, profileComplete, targetsAvailable]
+      properties:
+        healthDataConsent: { type: boolean }
+        termsAccepted: { type: boolean }
+        profileComplete: { type: boolean }
+        targetsAvailable: { type: boolean, description: False when the safety check prevents targets }
+    ProfileBase:
+      type: object
+      required: [birthDate, formulaSex, heightCm, activityLevel, goal, units, timeZone]
+      properties:
+        birthDate: { type: string, format: date }
+        formulaSex: { type: string, enum: [MALE, FEMALE, MIDPOINT] }
+        heightCm: { type: number, minimum: 90, maximum: 260 }
+        activityLevel: { type: string, enum: [SEDENTARY, LIGHT, MODERATE, VERY_ACTIVE] }
+        goal: { type: string, enum: [LOSE, MAINTAIN, GAIN] }
+        units: { type: string, enum: [METRIC, IMPERIAL] }
+        timeZone: { $ref: '#/components/schemas/TimeZone' }
+    ProfileInput:
+      allOf:
+        - $ref: '#/components/schemas/ProfileBase'
+        - type: object
+          required: [weightKg]
+          properties:
+            weightKg: { type: number, minimum: 20, maximum: 500 }
+            safetyAnswer: { type: string, enum: [NONE_APPLY, SOMETHING_APPLIES], description: Not sent in the MVP. Leave out when the check was not shown. }
+      unevaluatedProperties: false
+    Profile:
+      allOf:
+        - $ref: '#/components/schemas/ProfileBase'
+        - type: object
+          required: [safetyOutcome]
+          properties:
+            safetyOutcome: { type: [string, 'null'], enum: [CLEARED, NO_TARGETS, null], description: Null means the check has not been shown. }
+    Target:
+      type: object
+      required: [id, startsOn, kcal, proteinG, carbsG, fatG, source, calculatedKcal, lowestKcal]
+      properties:
+        id: { type: string, format: uuid }
+        startsOn: { type: string, format: date }
+        kcal: { type: integer }
+        proteinG: { type: integer }
+        carbsG: { type: integer }
+        fatG: { type: integer }
+        source: { type: string, enum: [CALCULATED, USER_ADJUSTED, WEEKLY_CHECK_IN] }
+        calculatedKcal: { type: integer, description: What the formula gave }
+        lowestKcal: { type: integer, enum: [1200, 1500], description: This person's safety limit }
+    TargetExplained:
+      allOf:
+        - $ref: '#/components/schemas/Target'
+        - type: object
+          required: [explanation]
+          properties:
+            explanation:
+              type: object
+              required: [restingKcal, dailyKcal, goalPercent, limitApplied, ruleVersion]
+              properties:
+                restingKcal: { type: integer }
+                dailyKcal: { type: integer }
+                goalPercent: { type: integer, enum: [85, 100, 110] }
+                limitApplied: { type: boolean }
+                ruleVersion: { type: string }
+    Serving:
+      type: object
+      required: [id, label, baseAmount]
+      properties:
+        id: { type: string, format: uuid }
+        label: { type: string }
+        baseAmount: { type: number, exclusiveMinimum: 0 }
+    Food:
+      type: object
+      required: [id, source, name, brand, baseUnit, kcal100, protein100, carbs100, fat100, servings]
+      properties:
+        id: { type: string, format: uuid }
+        source: { type: string, enum: [USDA, CUSTOM] }
+        name: { type: string }
+        brand: { type: [string, 'null'] }
+        baseUnit: { type: string, enum: [G, ML] }
+        kcal100: { $ref: '#/components/schemas/Nutrient' }
+        protein100: { $ref: '#/components/schemas/Nutrient' }
+        carbs100: { $ref: '#/components/schemas/Nutrient' }
+        fat100: { $ref: '#/components/schemas/Nutrient' }
+        servings:
+          type: array
+          items: { $ref: '#/components/schemas/Serving' }
+    FoodInput:
+      type: object
+      additionalProperties: false
+      required: [name, baseUnit, kcal100, protein100, carbs100, fat100]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        brand: { type: string, maxLength: 80 }
+        baseUnit: { type: string, enum: [G, ML] }
+        kcal100: { type: number, minimum: 0, maximum: 900 }
+        protein100: { type: number, minimum: 0, maximum: 100 }
+        carbs100: { type: number, minimum: 0, maximum: 100 }
+        fat100: { type: number, minimum: 0, maximum: 100 }
+        servings:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            additionalProperties: false
+            required: [label, baseAmount]
+            properties:
+              label: { type: string, minLength: 1, maxLength: 40 }
+              baseAmount: { type: number, exclusiveMinimum: 0, maximum: 10000 }
+    Nutrition:
+      type: object
+      required: [kcal, proteinG, carbsG, fatG]
+      properties:
+        kcal: { $ref: '#/components/schemas/Nutrient' }
+        proteinG: { $ref: '#/components/schemas/Nutrient' }
+        carbsG: { $ref: '#/components/schemas/Nutrient' }
+        fatG: { $ref: '#/components/schemas/Nutrient' }
+    RecipeInput:
+      type: object
+      additionalProperties: false
+      required: [name, servings, items]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        servings: { type: number, exclusiveMinimum: 0, maximum: 100 }
+        cookedWeightG: { type: number, exclusiveMinimum: 0, maximum: 50000 }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [foodId, baseAmount]
+            properties:
+              foodId: { type: string, format: uuid }
+              baseAmount: { type: number, exclusiveMinimum: 0, maximum: 50000 }
+    Recipe:
+      type: object
+      required: [id, name, servings, cookedWeightG, items, perServing]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        servings: { type: number }
+        cookedWeightG: { type: [number, 'null'] }
+        items:
+          type: array
+          items:
+            type: object
+            required: [food, baseAmount]
+            properties:
+              food: { $ref: '#/components/schemas/Food' }
+              baseAmount: { type: number }
+        perServing: { $ref: '#/components/schemas/Nutrition' }
+    LogEntryInput:
+      type: object
+      additionalProperties: false
+      required: [localDate, localHour, amount, unit, changedAt]
+      properties:
+        localDate: { type: string, format: date }
+        localHour: { type: integer, minimum: 0, maximum: 23 }
+        localMinute: { type: integer, minimum: 0, maximum: 59, description: Sent by the Log button. Left out when adding to an earlier hour. }
+        foodId: { type: string, format: uuid }
+        recipeId: { type: string, format: uuid }
+        amount: { type: number, exclusiveMinimum: 0, maximum: 10000 }
+        unit:
+          type: string
+          enum: [BASE, SERVING]
+          description: BASE is grams or millilitres. For a recipe it needs a cooked weight.
+        servingId: { type: string, format: uuid, description: Which named size. Needed for a food logged by SERVING. }
+        changedAt: { type: string, format: date-time }
+      oneOf:
+        - required: [foodId]
+        - required: [recipeId]
+    LogEntry:
+      allOf:
+        - type: object
+          required: [id, localDate, localHour, localMinute, foodId, recipeId, name, amount, unitLabel, changedAt]
+          properties:
+            id: { type: string, format: uuid }
+            localDate: { type: string, format: date }
+            localHour: { type: integer }
+            localMinute: { type: [integer, 'null'] }
+            foodId: { type: [string, 'null'], format: uuid }
+            recipeId: { type: [string, 'null'], format: uuid }
+            name: { type: string }
+            amount: { type: number }
+            unitLabel: { type: string }
+            changedAt: { type: string, format: date-time }
+        - $ref: '#/components/schemas/Nutrition'
+    Day:
+      type: object
+      required: [date, complete, target, eaten, hasUnknownNutrition, entries]
+      properties:
+        date: { type: string, format: date }
+        complete: { type: boolean }
+        target:
+          oneOf:
+            - $ref: '#/components/schemas/Target'
+            - type: 'null'
+        eaten: { $ref: '#/components/schemas/Nutrition' }
+        hasUnknownNutrition: { type: boolean, description: True when a total leaves out an unknown value }
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/LogEntry' }
+    WeightPoint:
+      type: object
+      required: [date, kg, average7Kg]
+      properties:
+        date: { type: string, format: date }
+        kg: { type: number }
+        average7Kg: { type: number, description: Average of the entries that exist in the last 7 days }
+    CheckIn:
+      type: object
+      required: [id, weekStart, result, reason, missing, currentTarget, suggestedTarget, decision]
+      properties:
+        id: { type: string, format: uuid }
+        weekStart: { type: string, format: date }
+        result: { type: string, enum: [NOT_ENOUGH_DATA, INTAKE_OFF_TARGET, KEEP, CHANGE] }
+        reason: { type: string }
+        missing:
+          type: object
+          description: What is still needed. All zero when there is enough data.
+          required: [days, weighIns, completeDays]
+          properties:
+            days: { type: integer }
+            weighIns: { type: integer }
+            completeDays: { type: integer }
+        currentTarget: { $ref: '#/components/schemas/Target' }
+        suggestedTarget:
+          oneOf:
+            - $ref: '#/components/schemas/Nutrition'
+            - type: 'null'
+        decision:
+          type: [string, 'null']
+          enum: [PENDING, ACCEPTED, DECLINED, null]
