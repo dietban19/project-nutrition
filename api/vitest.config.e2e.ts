@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     globals: true,
     root: './',
+    setupFiles: ['./test/use-test-database.ts'],
     include: ['**/*.e2e-spec.ts'],
   },
 });

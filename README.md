@@ -62,7 +62,18 @@ Expo Go works until Google sign-in is added. After that, the app needs its own d
 | Lint | `npm run lint` | `npm run lint` |
 | Tests | `npm run test:e2e` | None yet |
 
-The API tests use the database in `api/.env`. They remove what they add.
+GitHub runs all of these on every pull request to `develop` or `main` (`.github/workflows/checks.yml`).
+
+The API tests never use your Supabase database. They need a separate PostgreSQL database, set as `TEST_DATABASE_URL` in `api/.env`, and stop if it is missing. To run them on your computer, with PostgreSQL installed and running:
+
+```
+createdb nutrition_test
+cd api
+DATABASE_URL="postgresql://localhost:5432/nutrition_test" npm run db:deploy
+npm run test:e2e
+```
+
+Run the `db:deploy` line again after each new migration. If your PostgreSQL needs a user name and password, add them to both addresses: `postgresql://USER:PASSWORD@localhost:5432/nutrition_test`.
 
 ## Change the database
 
