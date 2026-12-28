@@ -1,0 +1,322 @@
+// Nutrition app: MVP database (PostgreSQL)
+// Runs unchanged on Supabase (development) and Cloud SQL (production).
+// Use only standard PostgreSQL. Do not reference Supabase schemas such as auth.*.
+// Rules Prisma cannot express are at the end of the first migration.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+// The connection address is in prisma.config.ts.
+datasource db {
+  provider = "postgresql"
+}
+
+enum FormulaSex {
+  MALE
+  FEMALE
+  MIDPOINT
+}
+
+enum ActivityLevel {
+  SEDENTARY
+  LIGHT
+  MODERATE
+  VERY_ACTIVE
+}
+
+enum Goal {
+  LOSE
+  MAINTAIN
+  GAIN
+}
+
+enum UnitSystem {
+  METRIC
+  IMPERIAL
+}
+
+/// Outcome only. Never store which condition was selected (HS-07).
+enum SafetyOutcome {
+  CLEARED
+  NO_TARGETS
+}
+
+enum ConsentType {
+  HEALTH_DATA
+  TERMS
+}
+
+enum TargetSource {
+  CALCULATED
+  USER_ADJUSTED
+  WEEKLY_CHECK_IN
+}
+
+enum FoodSource {
+  USDA
+  CUSTOM
+}
+
+enum BaseUnit {
+  G
+  ML
+}
+
+enum CheckInResult {
+  NOT_ENOUGH_DATA
+  INTAKE_OFF_TARGET
+  KEEP
+  CHANGE
+}
+
+enum CheckInDecision {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+model User {
+  id        String    @id @default(uuid()) @db.Uuid
+  /// ID from the sign-in service. The only link to it.
+  authUid   String    @unique @map("auth_uid")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  /// Set when the user asks for deletion. The API then refuses the account's tokens.
+  /// Data goes first, then the Firebase sign-in, then this row, within 30 days.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz
+
+  profile    Profile?
+  consents   Consent[]
+  weights    Weight[]
+  loggedDays LoggedDay[]
+  targets    Target[]
+  checkIns   CheckIn[]
+  foods      Food[]
+  recipes    Recipe[]
+  logEntries LogEntry[]
+
+  @@map("users")
+}
+
+model Profile {
+  userId        String        @id @map("user_id") @db.Uuid
+  birthDate     DateTime      @map("birth_date") @db.Date
+  formulaSex    FormulaSex    @map("formula_sex")
+  heightCm      Decimal       @map("height_cm") @db.Decimal(5, 1)
+  activityLevel ActivityLevel @map("activity_level")
+  goal          Goal
+  units         UnitSystem    @default(METRIC)
+  /// Such as America/Edmonton. Decides when a day starts.
+  timeZone      String        @map("time_zone")
+  /// Empty means the safety check has not been shown. It is not in the MVP.
+  safetyOutcome SafetyOutcome? @map("safety_outcome")
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("profiles")
+}
+
+model Consent {
+  id          String      @id @default(uuid()) @db.Uuid
+  userId      String      @map("user_id") @db.Uuid
+  type        ConsentType
+  version     String
+  grantedAt   DateTime    @default(now()) @map("granted_at") @db.Timestamptz
+  withdrawnAt DateTime?   @map("withdrawn_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@map("consents")
+}
+
+model Weight {
+  userId    String   @map("user_id") @db.Uuid
+  localDate DateTime @map("local_date") @db.Date
+  kg        Decimal  @db.Decimal(5, 2)
+  updatedAt DateTime @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// One weight per day. A second entry replaces the first (FR-19).
+  @@id([userId, localDate])
+  @@map("weights")
+}
+
+model LoggedDay {
+  userId    String   @map("user_id") @db.Uuid
+  localDate DateTime @map("local_date") @db.Date
+  complete  Boolean  @default(true)
+  updatedAt DateTime @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, localDate])
+  @@map("logged_days")
+}
+
+/// Past targets are never edited, so old days show the target that applied then (FR-09).
+model Target {
+  id             String       @id @default(uuid()) @db.Uuid
+  userId         String       @map("user_id") @db.Uuid
+  startsOn       DateTime     @map("starts_on") @db.Date
+  kcal           Int
+  proteinG       Int          @map("protein_g")
+  carbsG         Int          @map("carbs_g")
+  fatG           Int          @map("fat_g")
+  source         TargetSource
+  /// What the formula gave before the user adjusted it.
+  calculatedKcal Int          @map("calculated_kcal")
+  ruleVersion    String       @map("rule_version")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  checkInsFrom CheckIn[] @relation("CheckInFrom")
+  checkInTo    CheckIn?  @relation("CheckInTo")
+
+  /// The newest row on or before a date is that day's target.
+  @@index([userId, startsOn, createdAt])
+  @@map("targets")
+}
+
+model CheckIn {
+  id            String           @id @default(uuid()) @db.Uuid
+  userId        String           @map("user_id") @db.Uuid
+  weekStart     DateTime         @map("week_start") @db.Date
+  result        CheckInResult
+  /// Plain-language reason shown to the user.
+  reason        String
+  suggestedKcal Int?             @map("suggested_kcal")
+  /// Empty when there is nothing to accept.
+  decision      CheckInDecision?
+  decidedAt     DateTime?        @map("decided_at") @db.Timestamptz
+  fromTargetId  String           @map("from_target_id") @db.Uuid
+  toTargetId    String?          @unique @map("to_target_id") @db.Uuid
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  user       User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fromTarget Target  @relation("CheckInFrom", fields: [fromTargetId], references: [id], onDelete: Cascade)
+  toTarget   Target? @relation("CheckInTo", fields: [toTargetId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, weekStart])
+  @@map("check_ins")
+}
+
+/// USDA foods have no owner and are shared. Custom foods belong to one user.
+model Food {
+  id         String     @id @default(uuid()) @db.Uuid
+  ownerId    String?    @map("owner_id") @db.Uuid
+  source     FoodSource
+  /// USDA ID. Empty for custom foods.
+  sourceId   String?    @map("source_id")
+  name       String
+  brand      String?
+  baseUnit   BaseUnit   @default(G) @map("base_unit")
+  /// Per 100 g or 100 ml. Empty means unknown, not zero (US-09).
+  kcal100    Decimal?   @map("kcal_100") @db.Decimal(7, 2)
+  protein100 Decimal?   @map("protein_100") @db.Decimal(7, 2)
+  carbs100   Decimal?   @map("carbs_100") @db.Decimal(7, 2)
+  fat100     Decimal?   @map("fat_100") @db.Decimal(7, 2)
+  fetchedAt  DateTime?  @map("fetched_at") @db.Timestamptz
+  updatedAt  DateTime   @updatedAt @map("updated_at") @db.Timestamptz
+  archivedAt DateTime?  @map("archived_at") @db.Timestamptz
+
+  owner       User?         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  servings    FoodServing[]
+  recipeItems RecipeItem[]
+  logEntries  LogEntry[]
+
+  @@unique([source, sourceId])
+  @@index([ownerId])
+  @@map("foods")
+}
+
+model FoodServing {
+  id         String  @id @default(uuid()) @db.Uuid
+  foodId     String  @map("food_id") @db.Uuid
+  /// Such as "1 cup" or "1 large egg".
+  label      String
+  /// Size in the food's base unit.
+  baseAmount Decimal @map("base_amount") @db.Decimal(8, 2)
+
+  food Food @relation(fields: [foodId], references: [id], onDelete: Cascade)
+
+  @@unique([foodId, label])
+  @@map("food_servings")
+}
+
+/// A meal or recipe the user builds from foods.
+model Recipe {
+  id            String    @id @default(uuid()) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  name          String
+  servings      Decimal   @db.Decimal(6, 2)
+  /// Lets the user log by weight. Optional.
+  cookedWeightG Decimal?  @map("cooked_weight_g") @db.Decimal(8, 2)
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  archivedAt    DateTime? @map("archived_at") @db.Timestamptz
+
+  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items      RecipeItem[]
+  logEntries LogEntry[]
+
+  @@index([userId])
+  @@map("recipes")
+}
+
+model RecipeItem {
+  id         String  @id @default(uuid()) @db.Uuid
+  recipeId   String  @map("recipe_id") @db.Uuid
+  foodId     String  @map("food_id") @db.Uuid
+  /// In the food's base unit.
+  baseAmount Decimal @map("base_amount") @db.Decimal(8, 2)
+  position   Int
+
+  recipe Recipe @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  /// Cascade lets account deletion finish. In the app, foods are archived, not deleted.
+  food   Food   @relation(fields: [foodId], references: [id], onDelete: Cascade)
+
+  @@index([recipeId])
+  @@index([foodId])
+  @@map("recipe_items")
+}
+
+model LogEntry {
+  /// Created on the phone, so sending it twice cannot save it twice.
+  id          String   @id @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  /// The day and hour as the user saw them. They do not move when the user travels.
+  localDate   DateTime @map("local_date") @db.Date
+  localHour   Int      @map("local_hour") @db.SmallInt
+  localMinute Int?     @map("local_minute") @db.SmallInt
+  foodId      String?  @map("food_id") @db.Uuid
+  recipeId    String?  @map("recipe_id") @db.Uuid
+
+  /// What the user typed, such as 1.5 and "cup".
+  amount    Decimal @db.Decimal(8, 2)
+  unitLabel String  @map("unit_label")
+
+  /// Copied when logged, so later food changes do not rewrite history (FR-17).
+  name     String
+  kcal     Decimal? @db.Decimal(8, 2)
+  proteinG Decimal? @map("protein_g") @db.Decimal(8, 2)
+  carbsG   Decimal? @map("carbs_g") @db.Decimal(8, 2)
+  fatG     Decimal? @map("fat_g") @db.Decimal(8, 2)
+
+  /// Time of the change on the phone. The latest change wins.
+  changedAt DateTime  @map("changed_at") @db.Timestamptz
+  /// Time the server saved it. Phones ask for rows newer than their last sync.
+  syncedAt  DateTime  @default(now()) @updatedAt @map("synced_at") @db.Timestamptz
+  /// Kept briefly so other phones learn about the deletion.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  food   Food?   @relation(fields: [foodId], references: [id], onDelete: SetNull)
+  recipe Recipe? @relation(fields: [recipeId], references: [id], onDelete: SetNull)
+
+  @@index([userId, localDate])
+  @@index([userId, syncedAt])
+  @@map("log_entries")
+}
